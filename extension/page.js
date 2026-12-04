@@ -30,7 +30,7 @@ export function captureContext() {
   if (e < full.length && full[e] !== '\n') e++;
 
   // Very long "sentences" (lists, unpunctuated blocks): keep a window around the selection.
-  const MAX = 500;
+  const MAX = 1000;
   if (e - s > MAX) {
     const pad = Math.max(0, Math.floor((MAX - (end - start)) / 2));
     s = Math.max(s, start - pad);
@@ -54,21 +54,29 @@ export function showToast(state) {
 
   let body = '';
   if (state.status === 'loading') {
-    body = `<div class="term">${esc(state.text)}</div><div class="muted"><span class="dot"></span>正在记录并解析语境…</div>`;
+    const longCls = (state.text || '').length > 36 ? ' long' : '';
+    body = `<div class="term${longCls}">${esc(state.text)}</div><div class="muted"><span class="dot"></span>正在记录并解析语境…</div>`;
   } else if (state.status === 'error') {
-    body = `<div class="term">${esc(state.text || 'Word Record')}</div><div class="err">${esc(state.message)}</div>`;
+    const longCls = (state.text || '').length > 36 ? ' long' : '';
+    body = `<div class="term${longCls}">${esc(state.text || 'Word Record')}</div><div class="err">${esc(state.message)}</div>`;
   } else {
     const { entry, context, created } = state;
     const form = context?.form || entry.text;
+    const longCls = form.length > 36 ? ' long' : '';
+    const kindLabel = entry.kind === 'phrase' ? '词组' : entry.kind === 'expression' ? '表达' : '';
     const lemma = entry.lemma && entry.lemma.toLowerCase() !== form.toLowerCase()
       ? `<span class="lemma">→ ${esc(entry.lemma)}</span>` : '';
+    const sub = [entry.phonetic ? esc(entry.phonetic) : '', entry.pos ? `<i>${esc(entry.pos)}</i>` : ''].filter(Boolean).join(' ');
     const meaning = context?.meaning || entry.meaning;
+    const relatedCount = Array.isArray(entry.related) ? entry.related.length : 0;
     body = `
-      <div class="head"><span class="term">${esc(form)}</span>${lemma}
-        <span class="badge">${state.merged ? '已归入' : created ? '已记录' : '新语境'}</span></div>
-      <div class="sub">${esc(entry.phonetic)} <i>${esc(entry.pos)}</i></div>
+      <div class="head"><span class="term${longCls}">${esc(form)}</span>${lemma}
+        <span class="badges">${kindLabel ? `<span class="kind">${kindLabel}</span>` : ''}<span class="badge">${state.merged ? '已归入' : created ? '已记录' : '新语境'}</span></span></div>
+      ${sub ? `<div class="sub">${sub}</div>` : ''}
+      ${entry.pattern ? `<div class="pattern">结构：${esc(entry.pattern)}</div>` : ''}
       ${meaning ? `<div class="meaning">${esc(meaning)}</div>` : ''}
       ${context?.explanation ? `<div class="muted">${esc(context.explanation)}</div>` : ''}
+      ${relatedCount > 0 ? `<div class="related-tip">已提取 ${relatedCount} 条相关表达，可在词库一键收录</div>` : ''}
       ${entry.enrich_status === 'error' ? `<div class="err">已保存，但解析失败：${esc(entry.enrich_error)}</div>` : ''}`;
   }
 
@@ -81,16 +89,21 @@ export function showToast(state) {
         border-left: 4px solid #ffe066; animation: in .22s ease-out; }
       @media (prefers-color-scheme: dark) {
         .card { color: #e4e7ee; background: #1c2230; border-color: #2c3445; border-left-color: #e6c54f; }
-        .muted, .sub { color: #a5adc0 !important; }
+        .muted, .sub, .pattern, .related-tip, .kind { color: #a5adc0 !important; border-color: #2c3445 !important; }
       }
       @keyframes in { from { opacity: 0; transform: translateY(8px); } }
       .head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; padding-right: 18px; }
-      .term { font: 600 18px/1.3 "Iowan Old Style", Charter, Georgia, serif; }
+      .term { font: 600 18px/1.3 "Iowan Old Style", Charter, Georgia, serif; overflow-wrap: anywhere; }
+      .term.long { font-size: 14.5px; line-height: 1.45; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
       .lemma { color: #5d6782; font-weight: 500; }
-      .badge { margin-left: auto; font-size: 11px; color: #1e2b4a; background: #ffe066; border-radius: 999px; padding: 0 7px; }
+      .badges { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; flex: none; }
+      .kind { font-size: 11px; color: #5d6782; border: 1px solid #d9dce3; border-radius: 999px; padding: 0 6px; }
+      .badge { font-size: 11px; color: #1e2b4a; background: #ffe066; border-radius: 999px; padding: 0 7px; }
       .sub { color: #5d6782; font-size: 12.5px; margin-top: 2px; }
+      .pattern { color: #5d6782; font-size: 12.5px; margin-top: 6px; }
       .meaning { font-size: 15px; font-weight: 600; margin-top: 8px; }
       .muted { color: #5d6782; font-size: 12.5px; margin-top: 4px; }
+      .related-tip { color: #5d6782; font-size: 12px; margin-top: 8px; padding-top: 6px; border-top: 1px dashed #d9dce3; }
       .err { color: #b3261e; font-size: 12.5px; margin-top: 6px; }
       .close { position: absolute; top: 8px; right: 10px; border: 0; background: none; color: inherit; opacity: .5; cursor: pointer; font-size: 16px; }
       .close:hover { opacity: 1; }

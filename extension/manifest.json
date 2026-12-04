@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Word Record",
   "version": "0.1.0",
-  "description": "右键记录英文单词/短句及其上下文，自动解析语境含义。",
+  "description": "右键记录单词、词组或想记住的表达及其上下文，自动解析语境含义。",
   "permissions": ["contextMenus", "scripting", "activeTab", "storage"],
   "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
   "background": { "service_worker": "background.js", "type": "module" },
@@ -11,7 +11,7 @@
   "commands": {
     "capture-selection": {
       "suggested_key": { "default": "Alt+Shift+S" },
-      "description": "记录当前选中的单词/短句"
+      "description": "记录当前选中的单词、词组或表达"
     }
   }
 }

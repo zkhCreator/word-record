@@ -15,7 +15,7 @@ async function load() {
     $('stats').innerHTML = `<span><b>${total}</b>条记录</span>` + (stats ? `<span><b>${stats.due}</b>待复习</span>` : '');
     $('recent').innerHTML = items.length
       ? items.map((e) => `<li><span class="t">${esc(e.lemma || e.text)}</span><span class="m">${esc(e.meaning || '')}</span></li>`).join('')
-      : '<li class="empty">还没有记录。在网页上选中单词，右键即可记录。</li>';
+      : '<li class="empty">还没有记录。在网页上选中单词、词组或想记住的表达，右键即可记录。</li>';
   } catch {
     $('status').textContent = '未连接';
     $('status').className = 'status down';

@@ -11,8 +11,8 @@ h1 { font: 600 17px "Iowan Old Style", Charter, Georgia, serif; margin: 0; }
 .stats b { color: var(--fg); font-size: 16px; margin-right: 3px; }
 .recent { list-style: none; padding: 0; margin: 8px 0; }
 .recent li { padding: 6px 0; border-top: 1px solid var(--line); display: flex; gap: 8px; align-items: baseline; }
-.recent .t { font-family: "Iowan Old Style", Charter, Georgia, serif; font-weight: 600; font-size: 14px; }
-.recent .m { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.recent .t { font-family: "Iowan Old Style", Charter, Georgia, serif; font-weight: 600; font-size: 14px; max-width: 175px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex-shrink: 0; }
+.recent .m { color: var(--muted); min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .empty { color: var(--muted); padding: 8px 0; }
 .actions { display: flex; gap: 8px; margin: 10px 0; }
 button { flex: 1; padding: 7px 0; border-radius: 8px; border: 1px solid var(--line); background: transparent; color: var(--fg); cursor: pointer; font: inherit; }
