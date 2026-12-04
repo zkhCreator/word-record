@@ -8,8 +8,14 @@ import { EntryDetail } from '../components/EntryDetail';
 const KINDS = [
   { value: '', label: '全部' },
   { value: 'word', label: '单词' },
-  { value: 'phrase', label: '短语' },
+  { value: 'phrase', label: '词组' },
+  { value: 'expression', label: '表达' },
 ];
+
+const KIND_TAG: Record<string, string> = {
+  phrase: '词组',
+  expression: '表达',
+};
 
 export function Library({ selectedId }: { selectedId: number | null }) {
   const [q, setQ] = useState('');
@@ -100,7 +106,7 @@ export function Library({ selectedId }: { selectedId: number | null }) {
             {q || kind ? <p>没有匹配的记录。</p> : (
               <>
                 <p>还没有记录。</p>
-                <p className="faint">安装 extension 目录下的浏览器扩展后，在任意网页选中单词，右键选择「记录到 Word Record」。</p>
+                <p className="faint">安装 extension 目录下的浏览器扩展后，在任意网页选中单词、词组或想记住的表达，右键选择「记录到 Word Record」。</p>
               </>
             )}
           </div>
@@ -110,28 +116,37 @@ export function Library({ selectedId }: { selectedId: number | null }) {
             <section key={label}>
               <h3 className="group-label">{label}</h3>
               <ul>
-                {list.map((e) => (
-                  <li key={e.id}>
-                    <a
-                      href={`/entry/${e.id}`}
-                      className={`entry-row ${e.id === selectedId ? 'current' : ''}`}
-                      aria-current={e.id === selectedId ? 'page' : undefined}
-                      onClick={(ev) => {
-                        ev.preventDefault();
-                        navigate(`/entry/${e.id}`);
-                      }}
-                    >
-                      <span className="row-word">
-                        {e.lemma || e.text}
-                        {(e.forms?.length ?? 0) > 1 && <span className="row-forms">{e.forms!.filter((f) => f !== (e.lemma || '').toLowerCase()).join(' / ')}</span>}
-                      </span>
-                      <span className="row-meaning">
-                        {e.enrich_status === 'error' ? <span className="error">解析失败</span> : e.meaning || '…'}
-                      </span>
-                      {(e.context_count ?? 0) > 1 && <span className="row-count" title="语境数">{e.context_count}</span>}
-                    </a>
-                  </li>
-                ))}
+                {list.map((e) => {
+                  const head = e.lemma || e.text;
+                  const isExpr = e.kind === 'expression' || head.length > 26;
+                  return (
+                    <li key={e.id}>
+                      <a
+                        href={`/entry/${e.id}`}
+                        className={`entry-row ${e.id === selectedId ? 'current' : ''}`}
+                        aria-current={e.id === selectedId ? 'page' : undefined}
+                        onClick={(ev) => {
+                          ev.preventDefault();
+                          navigate(`/entry/${e.id}`);
+                        }}
+                      >
+                        <span className={`row-word ${isExpr ? 'is-expr' : ''}`}>
+                          {head}
+                          {!kind && KIND_TAG[e.kind] && <span className="row-kind">{KIND_TAG[e.kind]}</span>}
+                          {(e.forms?.length ?? 0) > 1 && (
+                            <span className="row-forms">{e.forms!.filter((f) => f !== (e.lemma || '').toLowerCase()).join(' / ')}</span>
+                          )}
+                        </span>
+                        <span className="row-meaning">
+                          {e.enrich_status === 'error'
+                            ? <span className="error">解析失败</span>
+                            : e.meaning || (e.enrich_status === 'manual' ? '（未填释义）' : '…')}
+                        </span>
+                        {(e.context_count ?? 0) > 1 && <span className="row-count" title="语境数">{e.context_count}</span>}
+                      </a>
+                    </li>
+                  );
+                })}
               </ul>
             </section>
           ))}
@@ -145,6 +160,7 @@ export function Library({ selectedId }: { selectedId: number | null }) {
             <EntryDetail
               id={selectedId}
               onChanged={replaceItem}
+              onAddedRelated={load}
               onMerged={(sourceId, target) => {
                 setItems((list) => list?.filter((e) => e.id !== sourceId) ?? list);
                 setTotal((t) => t - 1);
@@ -160,7 +176,7 @@ export function Library({ selectedId }: { selectedId: number | null }) {
             />
           </>
         ) : (
-          items && items.length > 0 && <div className="sheet sheet-empty"><p>从左侧选一个词查看。</p></div>
+          items && items.length > 0 && <div className="sheet sheet-empty"><p>从左侧选一条记录查看。</p></div>
         )}
       </main>
     </div>

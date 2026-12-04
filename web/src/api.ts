@@ -1,11 +1,21 @@
 export interface Sense { pos: string; meaning: string }
 export interface Example { en: string; zh: string }
+export type EntryKind = 'word' | 'phrase' | 'expression';
+
+export interface RelatedItem {
+  text: string;
+  meaning: string;
+  pattern?: string;
+  kind?: EntryKind;
+  savedEntryId?: number | null;
+}
 
 export interface Entry {
   id: number;
   text: string;
-  kind: 'word' | 'phrase';
+  kind: EntryKind;
   lemma: string | null;
+  pattern: string | null;
   phonetic: string | null;
   pos: string | null;
   meaning: string | null;
@@ -13,8 +23,9 @@ export interface Entry {
   form_note: string | null;
   senses: Sense[];
   examples: Example[];
+  related: RelatedItem[];
   notes: string;
-  enrich_status: 'pending' | 'done' | 'error';
+  enrich_status: 'pending' | 'done' | 'error' | 'manual';
   enrich_error: string | null;
   enrich_model: string | null;
   created_at: number;
@@ -57,6 +68,7 @@ export interface ReviewItem {
 export interface ReviewStats {
   total: number;
   due: number;
+  dueByKind: Record<EntryKind, number>;
   mastered: number;
   reviewedToday: number;
   nextDueAt: number | null;
@@ -73,6 +85,17 @@ export interface ModelInfo {
 
 export type ApiFormat = 'openai' | 'codex' | 'claude';
 
+export interface DirectionPreset {
+  id: string;
+  label: string;
+  desc: string;
+}
+
+export interface DirectionSetting {
+  presets: string[];
+  custom: string;
+}
+
 export interface Settings {
   format: ApiFormat;
   defaultFormat: ApiFormat;
@@ -82,9 +105,17 @@ export interface Settings {
   defaultBaseUrl: string;
   apiKeySet: boolean;
   apiKeyHint: string;
+  direction: DirectionSetting;
+  directionPresets: DirectionPreset[];
 }
 
-export interface SettingsPatch { model?: string; baseUrl?: string; apiKey?: string; format?: ApiFormat }
+export interface SettingsPatch {
+  model?: string;
+  baseUrl?: string;
+  apiKey?: string;
+  format?: ApiFormat;
+  direction?: DirectionSetting;
+}
 
 export type ConnectionTest = { ok: true; ms: number; count: number; items: ModelInfo[] } | { ok: false; ms?: number; error: string };
 
@@ -123,7 +154,10 @@ export const api = {
       body: JSON.stringify({ into }),
     }),
   enrich: (id: number) => request<{ entry: Entry; contexts: Context[] }>(`/api/entries/${id}/enrich`, { method: 'POST' }),
-  reviewQueue: () => request<{ items: ReviewItem[]; intervals: number[]; masteredStage: number }>('/api/review/queue'),
+  reviewQueue: (kind?: string) => {
+    const qs = kind ? `?kind=${encodeURIComponent(kind)}` : '';
+    return request<{ items: ReviewItem[]; intervals: number[]; masteredStage: number }>(`/api/review/queue${qs}`);
+  },
   reviewStats: () => request<ReviewStats>('/api/review/stats'),
   grade: (id: number, grade: Grade) =>
     request<{ review: ReviewState; preview: Record<Grade, number> }>(`/api/review/${id}`, { method: 'POST', body: JSON.stringify({ grade }) }),
@@ -134,6 +168,16 @@ export const api = {
   models: () => request<{ items: ModelInfo[]; current: string }>('/api/models'),
   testModel: (model: string, conn?: Partial<ConnectionDraft>) =>
     request<ModelTest>('/api/models/test', { method: 'POST', body: JSON.stringify({ ...conn, model }) }),
-  capture: (body: { text: string; sentence: string }) =>
+  capture: (body: {
+    text: string;
+    sentence: string;
+    url?: string;
+    title?: string;
+    kind?: EntryKind;
+    meaning?: string;
+    pattern?: string;
+    notes?: string;
+    skipEnrich?: boolean;
+  }) =>
     request<{ entry: Entry; context: Context; created: boolean; merged: boolean }>('/api/entries', { method: 'POST', body: JSON.stringify(body) }),
 };

@@ -1,5 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { api, type ConnectionDraft, type ConnectionTest, type ModelInfo, type ModelTest, type Settings, type SettingsPatch } from '../api';
+import {
+  api,
+  type ConnectionDraft,
+  type ConnectionTest,
+  type DirectionSetting,
+  type ModelInfo,
+  type ModelTest,
+  type Settings,
+  type SettingsPatch,
+} from '../api';
 import { ConnectionForm, type ConnectionValues } from '../components/ConnectionForm';
 
 const PROVIDER_NAMES: Record<string, string> = {
@@ -17,6 +26,7 @@ function formatContext(n: number | null) {
 }
 
 const fromSettings = (s: Settings): ConnectionValues => ({ format: s.format, baseUrl: s.baseUrl, apiKey: '', clearKey: false });
+const samePresets = (a: string[], b: string[]) => a.length === b.length && a.every((x) => b.includes(x));
 
 /**
  * Connection and model are one draft: the model list is loaded from the connection
@@ -26,6 +36,7 @@ export function SettingsView() {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [conn, setConn] = useState<ConnectionValues | null>(null);
   const [model, setModel] = useState('');
+  const [direction, setDirection] = useState<DirectionSetting>({ presets: [], custom: '' });
   const [status, setStatus] = useState<ConnectionTest | 'running' | null>(null);
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
@@ -37,6 +48,7 @@ export function SettingsView() {
     setSettings(s);
     setConn(fromSettings(s));
     setModel(s.model);
+    setDirection(s.direction);
   }
 
   useEffect(() => {
@@ -78,9 +90,18 @@ export function SettingsView() {
 
   const connChanged = conn.format !== settings.format || conn.baseUrl.trim() !== settings.baseUrl || !!conn.apiKey.trim() || conn.clearKey;
   const modelChanged = model !== settings.model;
-  const dirty = connChanged || modelChanged;
+  const directionChanged =
+    !samePresets(direction.presets, settings.direction.presets) || direction.custom.trim() !== settings.direction.custom;
+  const dirty = connChanged || modelChanged || directionChanged;
   const currentInfo = models?.find((m) => m.id === model);
   const missing = !!models && !currentInfo;
+
+  function togglePreset(id: string) {
+    setDirection((d) => ({
+      ...d,
+      presets: d.presets.includes(id) ? d.presets.filter((x) => x !== id) : [...d.presets, id],
+    }));
+  }
 
   async function test(id: string) {
     setTests((t) => ({ ...t, [id]: 'running' }));
@@ -95,6 +116,7 @@ export function SettingsView() {
     if (url !== settings!.baseUrl) patch.baseUrl = url === settings!.defaultBaseUrl ? '' : url;
     if (draft!.apiKey !== undefined) patch.apiKey = draft!.apiKey;
     if (modelChanged) patch.model = model;
+    if (directionChanged) patch.direction = { presets: direction.presets, custom: direction.custom.trim() };
     setSaving(true);
     try {
       reset(await api.saveSettings(patch));
@@ -107,6 +129,7 @@ export function SettingsView() {
   }
 
   const changes = [
+    directionChanged && '表达与解析方向',
     conn.format !== settings.format && `接口格式改为 ${FORMAT_NAMES[conn.format]}`,
     conn.baseUrl.trim() !== settings.baseUrl && '服务地址',
     (conn.apiKey.trim() || conn.clearKey) && (conn.clearKey ? '清除 API Key' : 'API Key'),
@@ -118,6 +141,54 @@ export function SettingsView() {
       <header className="settings-head">
         <h1>设置</h1>
       </header>
+
+      <section className="settings-section">
+        <h2 className="section-title">表达与解析方向</h2>
+        <p className="faint">
+          引导 AI 在解析词组、句型、金句或行业术语时的侧重点，也会影响提取的句式模板和推荐词组。可多选预设，也可以写下自己的偏重。
+        </p>
+        <div className="direction-card">
+          <div className="direction-presets" role="group" aria-label="预设方向">
+            {settings.directionPresets.map((p) => {
+              const active = direction.presets.includes(p.id);
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  aria-pressed={active}
+                  className={`preset-chip ${active ? 'on' : ''}`}
+                  onClick={() => togglePreset(p.id)}
+                  title={p.desc}
+                >
+                  <span className="preset-label">{p.label}</span>
+                  <span className="preset-desc">{p.desc}</span>
+                </button>
+              );
+            })}
+          </div>
+          <label className="direction-custom">
+            <span>自定义补充（可选）</span>
+            <textarea
+              value={direction.custom}
+              onChange={(e) => setDirection((d) => ({ ...d, custom: e.target.value }))}
+              placeholder="例如：偏重收集精炼有力的中英文金句和地道搭配，优先提炼可复用句型骨架"
+              maxLength={500}
+              rows={2}
+            />
+          </label>
+          {(direction.presets.length > 0 || direction.custom.trim()) && (
+            <div className="direction-foot">
+              <button
+                type="button"
+                className="link-btn inline"
+                onClick={() => setDirection({ presets: [], custom: '' })}
+              >
+                清空方向设置
+              </button>
+            </div>
+          )}
+        </div>
+      </section>
 
       <section className="settings-section">
         <h2 className="section-title">模型服务</h2>
