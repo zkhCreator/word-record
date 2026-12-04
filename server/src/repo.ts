@@ -1,5 +1,5 @@
 import type { DB } from './db.ts';
-import type { Enrichment } from './llm.ts';
+import { ENTRY_KINDS, inferKind, type Enrichment, type EntryKind, type RelatedItem } from './llm.ts';
 import { initialState, schedule, MASTERED_STAGE, type Grade, type ReviewState } from './srs.ts';
 
 export interface Context {
@@ -19,8 +19,9 @@ export interface Entry {
   id: number;
   text: string;
   normalized: string;
-  kind: 'word' | 'phrase';
+  kind: EntryKind;
   lemma: string | null;
+  pattern: string | null;
   phonetic: string | null;
   pos: string | null;
   meaning: string | null;
@@ -28,8 +29,9 @@ export interface Entry {
   form_note: string | null;
   senses: { pos: string; meaning: string }[];
   examples: { en: string; zh: string }[];
+  related: (RelatedItem & { savedEntryId?: number | null })[];
   notes: string;
-  enrich_status: 'pending' | 'done' | 'error';
+  enrich_status: 'pending' | 'done' | 'error' | 'manual';
   enrich_error: string | null;
   enrich_model: string | null;
   created_at: number;
@@ -38,17 +40,29 @@ export interface Entry {
   forms?: string[];
 }
 
-type EntryRow = Omit<Entry, 'senses' | 'examples'> & { senses: string; examples: string };
+type EntryRow = Omit<Entry, 'senses' | 'examples' | 'related'> & { senses: string; examples: string; related: string | null };
 
 export const normalizeText = (text: string) =>
-  text.trim().replace(/\s+/g, ' ').replace(/^[\s"'“”‘’(\[]+|[\s"'“”‘’)\],.;:!?]+$/g, '').toLowerCase();
+  text
+    .trim()
+    .replace(/\s+/g, ' ')
+    .replace(/^[\s"'“”‘’(\[「『（【]+|[\s"'“”‘’)\],.;:!?」』）】。，！？；：]+$/g, '')
+    .toLowerCase();
 
 export const cleanText = (text: string) =>
-  text.trim().replace(/\s+/g, ' ').replace(/^[\s"'“”‘’(\[]+|[\s"'“”‘’)\],.;:!?]+$/g, '');
+  text
+    .trim()
+    .replace(/\s+/g, ' ')
+    .replace(/^[\s"'“”‘’(\[「『（【]+|[\s"'“”‘’)\],.;:」』）】。，；：]+$/g, '');
 
 function hydrate(row: EntryRow | undefined): Entry | undefined {
   if (!row) return undefined;
-  return { ...row, senses: JSON.parse(row.senses), examples: JSON.parse(row.examples) };
+  return {
+    ...row,
+    senses: JSON.parse(row.senses || '[]'),
+    examples: JSON.parse(row.examples || '[]'),
+    related: JSON.parse(row.related || '[]'),
+  };
 }
 
 export class Repo {
@@ -71,12 +85,27 @@ export class Repo {
     return row ? this.getEntry(row.entry_id) : undefined;
   }
 
-  /** Oldest other entry sharing this lemma (case-insensitive). */
+  /** Oldest other word/phrase entry sharing this lemma (case-insensitive). */
   findByLemma(lemma: string, excludeId: number) {
     const row = this.db
-      .prepare('SELECT id FROM entries WHERE lower(lemma) = lower(?) AND id != ? ORDER BY id LIMIT 1')
+      .prepare("SELECT id FROM entries WHERE lower(lemma) = lower(?) AND id != ? AND kind IN ('word', 'phrase') ORDER BY id LIMIT 1")
       .get(lemma, excludeId) as { id: number } | undefined;
     return row ? this.getEntry(row.id) : undefined;
+  }
+
+  findMatchingEntryId(text: string): number | null {
+    const norm = normalizeText(text);
+    if (!norm) return null;
+    const byForm = this.db.prepare('SELECT entry_id FROM entry_forms WHERE form = ?').get(norm) as { entry_id: number } | undefined;
+    if (byForm) return byForm.entry_id;
+    const byLemma = this.db
+      .prepare('SELECT id FROM entries WHERE lower(lemma) = ? ORDER BY id LIMIT 1')
+      .get(norm) as { id: number } | undefined;
+    return byLemma?.id ?? null;
+  }
+
+  resolveRelated(items: RelatedItem[]) {
+    return items.map((item) => ({ ...item, savedEntryId: this.findMatchingEntryId(item.text) }));
   }
 
   /** Folds `sourceId` into `targetId`: contexts, forms, notes and review history move; the source is deleted. */
@@ -103,12 +132,15 @@ export class Repo {
     })();
   }
 
-  /** Merges every group of entries that share a lemma into the oldest one. Returns how many were folded. */
+  /** Merges every group of word/phrase entries that share a lemma into the oldest one. Returns how many were folded. */
   aggregateByLemma() {
     const groups = this.db
       .prepare(
-        `SELECT group_concat(id) AS ids FROM (SELECT id, lower(lemma) AS l FROM entries WHERE lemma IS NOT NULL AND lemma != '' ORDER BY id)
-         GROUP BY l HAVING COUNT(*) > 1`,
+        `SELECT group_concat(id) AS ids FROM (
+           SELECT id, lower(lemma) AS l FROM entries
+           WHERE lemma IS NOT NULL AND lemma != '' AND kind IN ('word', 'phrase')
+           ORDER BY id
+         ) GROUP BY l HAVING COUNT(*) > 1`,
       )
       .all() as { ids: string }[];
     let merged = 0;
@@ -137,18 +169,35 @@ export class Repo {
   }
 
   /** Inserts the entry if new and attaches the sentence as a context (deduped per entry). */
-  capture(input: { text: string; sentence: string; url?: string; title?: string }) {
+  capture(input: {
+    text: string;
+    sentence: string;
+    url?: string;
+    title?: string;
+    kind?: EntryKind;
+    meaning?: string;
+    pattern?: string;
+    notes?: string;
+    skipEnrich?: boolean;
+  }) {
     const now = Date.now();
-    const text = cleanText(input.text);
-    const normalized = normalizeText(input.text);
+    const text = cleanText(input.text) || input.text.trim();
+    const normalized = normalizeText(input.text) || text.toLowerCase();
+    const customMeaning = input.meaning?.trim() || null;
+    const customPattern = input.pattern?.trim() || null;
+    const customNotes = input.notes?.trim() ?? '';
     return this.db.transaction(() => {
       let entry = this.findByForm(normalized);
       const created = !entry;
       if (!entry) {
-        const kind = /\s/.test(text) ? 'phrase' : 'word';
+        const kind = input.kind && ENTRY_KINDS.includes(input.kind) ? input.kind : inferKind(text);
+        const enrichStatus = input.skipEnrich ? 'manual' : 'pending';
         const { lastInsertRowid } = this.db
-          .prepare('INSERT INTO entries (text, normalized, kind, created_at, updated_at) VALUES (?, ?, ?, ?, ?)')
-          .run(text, normalized, kind, now, now);
+          .prepare(
+            `INSERT INTO entries (text, normalized, kind, meaning, pattern, notes, enrich_status, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(text, normalized, kind, customMeaning, customPattern, customNotes, enrichStatus, now, now);
         this.db.prepare('INSERT INTO entry_forms (form, entry_id) VALUES (?, ?)').run(normalized, Number(lastInsertRowid));
         entry = this.getEntry(Number(lastInsertRowid))!;
         const r = initialState(now);
@@ -161,9 +210,10 @@ export class Repo {
         .prepare('SELECT * FROM contexts WHERE entry_id = ? AND sentence = ?')
         .get(entry.id, sentence) as Context | undefined;
       if (!context) {
+        const ctxMeaning = input.skipEnrich ? customMeaning : null;
         const { lastInsertRowid } = this.db
-          .prepare('INSERT INTO contexts (entry_id, sentence, url, title, form, created_at) VALUES (?, ?, ?, ?, ?, ?)')
-          .run(entry.id, sentence, input.url ?? null, input.title ?? null, text, now);
+          .prepare('INSERT INTO contexts (entry_id, sentence, url, title, form, meaning, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+          .run(entry.id, sentence, input.url ?? null, input.title ?? null, text, ctxMeaning, now);
         context = this.getContext(Number(lastInsertRowid))!;
         this.touch(entry.id);
       }
@@ -183,30 +233,56 @@ export class Repo {
     this.db.prepare('DELETE FROM settings WHERE key = ?').run(key);
   }
 
-  applyEnrichment(entryId: number, contextId: number | null, e: Enrichment, overwriteEntry: boolean, model: string) {
+  applyEnrichment(
+    entryId: number,
+    contextId: number | null,
+    e: Enrichment,
+    overwriteEntry: boolean,
+    model: string,
+    opts?: { preserveKind?: boolean; preserveFields?: { meaning?: string; pattern?: string } },
+  ) {
     const now = Date.now();
     this.db.transaction(() => {
       if (overwriteEntry) {
+        const existing = opts?.preserveKind ? this.getEntry(entryId) : undefined;
+        const kind = existing ? existing.kind : e.kind;
+        const meaning = opts?.preserveFields?.meaning?.trim() || e.meaning;
+        const pattern = opts?.preserveFields?.pattern?.trim() || e.pattern;
         this.db
           .prepare(
-            `UPDATE entries SET kind = ?, lemma = ?, phonetic = ?, pos = ?, meaning = ?, definition_en = ?,
-             form_note = ?, senses = ?, examples = ?, enrich_status = 'done', enrich_error = NULL, enrich_model = ?,
+            `UPDATE entries SET kind = ?, lemma = ?, pattern = ?, phonetic = ?, pos = ?, meaning = ?, definition_en = ?,
+             form_note = ?, senses = ?, examples = ?, related = ?, enrich_status = 'done', enrich_error = NULL, enrich_model = ?,
              updated_at = ? WHERE id = ?`,
           )
-          .run(e.kind, e.lemma, e.phonetic, e.pos, e.meaning, e.definition_en, e.form_note,
-            JSON.stringify(e.senses), JSON.stringify(e.examples), model, now, entryId);
+          .run(
+            kind,
+            e.lemma,
+            pattern,
+            e.phonetic,
+            e.pos,
+            meaning,
+            e.definition_en,
+            e.form_note,
+            JSON.stringify(e.senses),
+            JSON.stringify(e.examples),
+            JSON.stringify(e.related),
+            model,
+            now,
+            entryId,
+          );
       }
       if (contextId != null) {
+        const ctxMeaning = opts?.preserveFields?.meaning?.trim() || e.meaning;
         this.db
           .prepare('UPDATE contexts SET meaning = ?, explanation = ?, translation = ? WHERE id = ?')
-          .run(e.meaning, e.explanation, e.translation, contextId);
+          .run(ctxMeaning, e.explanation, e.translation, contextId);
       }
     })();
   }
 
   markEnrichError(entryId: number, message: string) {
     this.db
-      .prepare(`UPDATE entries SET enrich_status = 'error', enrich_error = ?, updated_at = ? WHERE id = ? AND enrich_status != 'done'`)
+      .prepare(`UPDATE entries SET enrich_status = 'error', enrich_error = ?, updated_at = ? WHERE id = ? AND enrich_status IN ('pending', 'error')`)
       .run(message.slice(0, 500), Date.now(), entryId);
   }
 
@@ -214,11 +290,14 @@ export class Repo {
     const where: string[] = [];
     const params: unknown[] = [];
     if (opts.q) {
-      where.push('(e.lemma LIKE ? OR e.meaning LIKE ? OR e.id IN (SELECT entry_id FROM entry_forms WHERE form LIKE ?))');
-      const like = `%${opts.q.toLowerCase()}%`;
-      params.push(like, `%${opts.q}%`, like);
+      where.push(
+        '(e.lemma LIKE ? OR e.text LIKE ? OR e.meaning LIKE ? OR e.pattern LIKE ? OR e.notes LIKE ? OR e.id IN (SELECT entry_id FROM entry_forms WHERE form LIKE ?))',
+      );
+      const likeLower = `%${opts.q.toLowerCase()}%`;
+      const likeRaw = `%${opts.q}%`;
+      params.push(likeLower, likeRaw, likeRaw, likeRaw, likeRaw, likeLower);
     }
-    if (opts.kind === 'word' || opts.kind === 'phrase') {
+    if (opts.kind && ENTRY_KINDS.includes(opts.kind as EntryKind)) {
       where.push('e.kind = ?');
       params.push(opts.kind);
     }
@@ -240,14 +319,23 @@ export class Repo {
     return { items, total };
   }
 
-  update(id: number, patch: Partial<Pick<Entry, 'notes' | 'meaning' | 'lemma' | 'phonetic' | 'pos' | 'definition_en'>>) {
-    const fields = (['notes', 'meaning', 'lemma', 'phonetic', 'pos', 'definition_en'] as const).filter(
+  update(
+    id: number,
+    patch: Partial<Pick<Entry, 'notes' | 'meaning' | 'lemma' | 'phonetic' | 'pos' | 'definition_en' | 'pattern' | 'kind'>>,
+  ) {
+    const strFields = (['notes', 'meaning', 'lemma', 'phonetic', 'pos', 'definition_en', 'pattern'] as const).filter(
       (k) => typeof patch[k] === 'string',
     );
-    if (fields.length) {
+    const sets = strFields.map((f) => `${f} = ?`);
+    const values: unknown[] = strFields.map((f) => patch[f]);
+    if (patch.kind && ENTRY_KINDS.includes(patch.kind)) {
+      sets.push('kind = ?');
+      values.push(patch.kind);
+    }
+    if (sets.length) {
       this.db
-        .prepare(`UPDATE entries SET ${fields.map((f) => `${f} = ?`).join(', ')}, updated_at = ? WHERE id = ?`)
-        .run(...fields.map((f) => patch[f]), Date.now(), id);
+        .prepare(`UPDATE entries SET ${sets.join(', ')}, updated_at = ? WHERE id = ?`)
+        .run(...values, Date.now(), id);
     }
     return this.getEntry(id);
   }
@@ -266,10 +354,16 @@ export class Repo {
       .get(entryId) as ReviewState | undefined;
   }
 
-  dueEntries(now: number, limit: number) {
-    const ids = this.db
-      .prepare('SELECT entry_id FROM reviews WHERE due_at <= ? ORDER BY due_at ASC LIMIT ?')
-      .all(now, limit) as { entry_id: number }[];
+  dueEntries(now: number, limit: number, kind?: EntryKind) {
+    const ids = (
+      kind && ENTRY_KINDS.includes(kind)
+        ? this.db
+            .prepare(
+              'SELECT r.entry_id FROM reviews r JOIN entries e ON e.id = r.entry_id WHERE r.due_at <= ? AND e.kind = ? ORDER BY r.due_at ASC LIMIT ?',
+            )
+            .all(now, kind, limit)
+        : this.db.prepare('SELECT entry_id FROM reviews WHERE due_at <= ? ORDER BY due_at ASC LIMIT ?').all(now, limit)
+    ) as { entry_id: number }[];
     return ids.map(({ entry_id }) => ({
       entry: this.getEntry(entry_id)!,
       contexts: this.contexts(entry_id),
@@ -301,9 +395,17 @@ export class Repo {
       const to = startOfDay + (i + 1) * DAY;
       return { day: startOfDay + i * DAY, count: one('SELECT COUNT(*) AS n FROM reviews WHERE due_at >= ? AND due_at < ?', from, to) };
     });
+    const dueRows = this.db
+      .prepare('SELECT e.kind, COUNT(*) AS n FROM reviews r JOIN entries e ON e.id = r.entry_id WHERE r.due_at <= ? GROUP BY e.kind')
+      .all(now) as { kind: EntryKind; n: number }[];
+    const dueByKind: Record<EntryKind, number> = { word: 0, phrase: 0, expression: 0 };
+    for (const r of dueRows) {
+      if (r.kind in dueByKind) dueByKind[r.kind] = r.n;
+    }
     return {
       total: one('SELECT COUNT(*) AS n FROM reviews'),
       due: one('SELECT COUNT(*) AS n FROM reviews WHERE due_at <= ?', now),
+      dueByKind,
       mastered: one('SELECT COUNT(*) AS n FROM reviews WHERE stage >= ?', MASTERED_STAGE),
       reviewedToday: one('SELECT COUNT(*) AS n FROM review_logs WHERE reviewed_at >= ?', startOfDay),
       nextDueAt: (this.db.prepare('SELECT MIN(due_at) AS t FROM reviews WHERE due_at > ?').get(now) as { t: number | null }).t,

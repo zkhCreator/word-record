@@ -85,6 +85,10 @@ const migrations: string[] = [
 
   CREATE INDEX idx_entries_lemma_lower ON entries(lower(lemma));
   `,
+  `
+  ALTER TABLE entries ADD COLUMN pattern TEXT;
+  ALTER TABLE entries ADD COLUMN related TEXT NOT NULL DEFAULT '[]';
+  `,
 ];
 
 export function openDb(file: string): DB {

@@ -1,8 +1,18 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import express, { type Request, type Response, type NextFunction } from 'express';
-import type { Repo } from './repo.ts';
-import { API_FORMATS, type ApiFormat, type Connection, type Enricher, type ModelLister } from './llm.ts';
+import type { Entry, Repo } from './repo.ts';
+import {
+  API_FORMATS,
+  DIRECTION_PRESETS,
+  ENTRY_KINDS,
+  type ApiFormat,
+  type Connection,
+  type DirectionSetting,
+  type Enricher,
+  type EntryKind,
+  type ModelLister,
+} from './llm.ts';
 import { config } from './config.ts';
 import { GRADES, MASTERED_STAGE, INTERVALS, preview, type Grade } from './srs.ts';
 
@@ -42,11 +52,26 @@ export function isAllowedOrigin(origin: string, extra: string[] = []) {
   }
 }
 
+const DEFAULT_DIRECTION: DirectionSetting = { presets: [], custom: '' };
+const VALID_PRESETS = new Set(DIRECTION_PRESETS.map((p) => p.id));
+
+function parseDirection(raw: unknown): DirectionSetting | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const o = raw as Record<string, unknown>;
+  if (o.presets !== undefined && (!Array.isArray(o.presets) || o.presets.some((p) => typeof p !== 'string'))) return null;
+  if (o.custom !== undefined && typeof o.custom !== 'string') return null;
+  const presets = [...new Set(((o.presets as string[] | undefined) ?? []).filter((id) => VALID_PRESETS.has(id)))];
+  const custom = ((o.custom as string | undefined) ?? '').trim();
+  if (custom.length > 500) return null;
+  return { presets, custom };
+}
+
 export function createApp(repo: Repo, deps: Deps, opts: { webDist?: string; allowedOrigins?: string[] } = {}) {
   const { enrich, listModels } = deps;
   const defaultModel = deps.defaultModel ?? config.magpie.model;
   const currentModel = () => repo.getSetting('model') || defaultModel;
   const asFormat = (v: unknown): ApiFormat | undefined => (API_FORMATS.includes(v as ApiFormat) ? (v as ApiFormat) : undefined);
+  const asKind = (v: unknown): EntryKind | undefined => (ENTRY_KINDS.includes(v as EntryKind) ? (v as EntryKind) : undefined);
   const defaultConnection: Connection = deps.defaultConnection ?? {
     baseUrl: config.magpie.baseUrl,
     apiKey: config.magpie.apiKey,
@@ -57,7 +82,16 @@ export function createApp(repo: Repo, deps: Deps, opts: { webDist?: string; allo
     apiKey: repo.getSetting('apiKey') ?? defaultConnection.apiKey,
     format: asFormat(repo.getSetting('apiFormat')) ?? defaultConnection.format,
   });
-  const callOptions = (model = currentModel()) => ({ ...currentConnection(), model });
+  const currentDirection = (): DirectionSetting => {
+    const raw = repo.getSetting('direction');
+    if (!raw) return DEFAULT_DIRECTION;
+    try {
+      return parseDirection(JSON.parse(raw)) ?? DEFAULT_DIRECTION;
+    } catch {
+      return DEFAULT_DIRECTION;
+    }
+  };
+  const callOptions = (model = currentModel()) => ({ ...currentConnection(), model, direction: currentDirection() });
 
   // The key itself never leaves the server; the UI only gets a masked hint.
   const settingsView = () => {
@@ -71,6 +105,8 @@ export function createApp(repo: Repo, deps: Deps, opts: { webDist?: string; allo
       defaultFormat: defaultConnection.format,
       apiKeySet: !!conn.apiKey,
       apiKeyHint: maskKey(conn.apiKey),
+      direction: currentDirection(),
+      directionPresets: DIRECTION_PRESETS.map(({ id, label, desc }) => ({ id, label, desc })),
     };
   };
   const app = express();
@@ -94,14 +130,30 @@ export function createApp(repo: Repo, deps: Deps, opts: { webDist?: string; allo
 
   const idParam = (req: Request) => Number(req.params.id);
 
-  /** Enriches and returns the id the entry ends up under (a new entry may fold into one sharing its lemma). */
-  async function runEnrichment(entryId: number, contextId: number | null, text: string, sentence: string, aggregate = false) {
+  const withResolvedRelated = (entry: Entry) => ({ ...entry, related: repo.resolveRelated(entry.related) });
+
+  /** Enriches and returns the id the entry ends up under (a new word/phrase entry may fold into one sharing its lemma). */
+  async function runEnrichment(
+    entryId: number,
+    contextId: number | null,
+    text: string,
+    sentence: string,
+    opts?: { aggregate?: boolean; kindHint?: EntryKind; preserveKind?: boolean; preserveFields?: { meaning?: string; pattern?: string } },
+  ) {
     const entry = repo.getEntry(entryId)!;
     const model = currentModel();
+    const overwriteEntry = entry.enrich_status === 'pending' || entry.enrich_status === 'error';
     try {
-      const result = await enrich(text, sentence, callOptions(model));
-      repo.applyEnrichment(entryId, contextId, result, entry.enrich_status !== 'done', model);
-      const existing = aggregate ? repo.findByLemma(result.lemma, entryId) : undefined;
+      const result = await enrich(text, sentence, { ...callOptions(model), kindHint: opts?.kindHint });
+      repo.applyEnrichment(entryId, contextId, result, overwriteEntry, model, {
+        preserveKind: opts?.preserveKind,
+        preserveFields: opts?.preserveFields,
+      });
+      const canAggregate =
+        opts?.aggregate &&
+        result.kind !== 'expression' &&
+        (!opts?.preserveKind || entry.kind !== 'expression');
+      const existing = canAggregate ? repo.findByLemma(result.lemma, entryId) : undefined;
       if (existing) {
         repo.merge(entryId, existing.id);
         return existing.id;
@@ -122,7 +174,7 @@ export function createApp(repo: Repo, deps: Deps, opts: { webDist?: string; allo
 
   /** Fields left out stay unchanged; an empty baseUrl restores the default, an empty apiKey clears it. */
   app.put('/api/settings', (req, res) => {
-    const { model, baseUrl, apiKey, format } = req.body ?? {};
+    const { model, baseUrl, apiKey, format, direction } = req.body ?? {};
     if (format !== undefined && !asFormat(format)) return res.status(400).json({ error: `format must be one of ${API_FORMATS.join(', ')}` });
     if (model !== undefined && (typeof model !== 'string' || !model.trim())) {
       return res.status(400).json({ error: 'model must be a non-empty string' });
@@ -131,6 +183,9 @@ export function createApp(repo: Repo, deps: Deps, opts: { webDist?: string; allo
       return res.status(400).json({ error: '服务地址必须是 http:// 或 https:// 开头的 URL' });
     }
     if (apiKey !== undefined && typeof apiKey !== 'string') return res.status(400).json({ error: 'apiKey must be a string' });
+    if (direction !== undefined && !parseDirection(direction)) {
+      return res.status(400).json({ error: '方向设置格式无效（自定义说明最多 500 字）' });
+    }
 
     if (typeof model === 'string') repo.setSetting('model', model.trim());
     if (typeof baseUrl === 'string') {
@@ -139,6 +194,7 @@ export function createApp(repo: Repo, deps: Deps, opts: { webDist?: string; allo
     }
     if (typeof apiKey === 'string') repo.setSetting('apiKey', apiKey.trim());
     if (format) repo.setSetting('apiFormat', format);
+    if (direction !== undefined) repo.setSetting('direction', JSON.stringify(parseDirection(direction)));
     res.json(settingsView());
   });
 
@@ -187,27 +243,46 @@ export function createApp(repo: Repo, deps: Deps, opts: { webDist?: string; allo
   });
 
   app.post('/api/entries', async (req, res) => {
-    const { text, sentence, url, title } = req.body ?? {};
+    const { text, sentence, url, title, kind: rawKind, meaning, pattern, notes, skipEnrich } = req.body ?? {};
     if (typeof text !== 'string' || !text.trim()) return res.status(400).json({ error: 'text is required' });
-    if (text.length > 200) return res.status(400).json({ error: 'selection too long (max 200 chars)' });
+    if (text.length > 1000) return res.status(400).json({ error: 'selection too long (max 1000 chars)' });
+    const kind = rawKind === undefined || rawKind === '' ? undefined : asKind(rawKind);
+    if (rawKind !== undefined && rawKind !== '' && !kind) {
+      return res.status(400).json({ error: `kind must be one of ${ENTRY_KINDS.join(', ')}` });
+    }
+    const customMeaning = typeof meaning === 'string' ? meaning.trim() : undefined;
+    const customPattern = typeof pattern === 'string' ? pattern.trim() : undefined;
+    const customNotes = typeof notes === 'string' ? notes.trim() : undefined;
+    const skip = skipEnrich === true;
+
     const captured = repo.capture({
       text,
-      sentence: typeof sentence === 'string' ? sentence.slice(0, 2000) : '',
+      sentence: typeof sentence === 'string' ? sentence.slice(0, 4000) : '',
       url: typeof url === 'string' ? url : undefined,
       title: typeof title === 'string' ? title : undefined,
+      kind,
+      meaning: customMeaning,
+      pattern: customPattern,
+      notes: customNotes,
+      skipEnrich: skip,
     });
-    // Each new sentence gets its own contextual meaning, even for a word we already know.
+    // Each new sentence gets its own contextual meaning, even for an entry we already know.
     let entryId = captured.entry.id;
-    if (captured.created || !captured.context.meaning) {
+    if (!skip && (captured.created || !captured.context.meaning)) {
       const form = captured.context.form ?? captured.entry.text;
-      entryId = await runEnrichment(entryId, captured.context.id, form, captured.context.sentence, captured.created);
+      entryId = await runEnrichment(entryId, captured.context.id, form, captured.context.sentence, {
+        aggregate: captured.created,
+        kindHint: kind,
+        preserveKind: !!kind,
+        preserveFields: captured.created ? { meaning: customMeaning, pattern: customPattern } : undefined,
+      });
     }
     const merged = entryId !== captured.entry.id;
     const created = captured.created && !merged;
     res.status(created ? 201 : 200).json({
       created,
       merged,
-      entry: repo.getEntry(entryId),
+      entry: withResolvedRelated(repo.getEntry(entryId)!),
       context: repo.getContext(captured.context.id),
     });
   });
@@ -221,13 +296,16 @@ export function createApp(repo: Repo, deps: Deps, opts: { webDist?: string; allo
   app.get('/api/entries/:id', (req, res) => {
     const entry = repo.getEntry(idParam(req));
     if (!entry) return res.status(404).json({ error: 'not found' });
-    res.json({ entry, contexts: repo.contexts(entry.id), review: repo.reviewState(entry.id) });
+    res.json({ entry: withResolvedRelated(entry), contexts: repo.contexts(entry.id), review: repo.reviewState(entry.id) });
   });
 
   app.patch('/api/entries/:id', (req, res) => {
+    if (req.body?.kind !== undefined && !asKind(req.body.kind)) {
+      return res.status(400).json({ error: `kind must be one of ${ENTRY_KINDS.join(', ')}` });
+    }
     const entry = repo.update(idParam(req), req.body ?? {});
     if (!entry) return res.status(404).json({ error: 'not found' });
-    res.json({ entry });
+    res.json({ entry: withResolvedRelated(entry) });
   });
 
   app.delete('/api/entries/:id', (req, res) => {
@@ -241,7 +319,7 @@ export function createApp(repo: Repo, deps: Deps, opts: { webDist?: string; allo
     if (!Number.isInteger(into) || into === id) return res.status(400).json({ error: 'into must be another entry id' });
     const entry = repo.merge(id, into);
     if (!entry) return res.status(404).json({ error: 'not found' });
-    res.json({ entry, contexts: repo.contexts(entry.id), review: repo.reviewState(entry.id) });
+    res.json({ entry: withResolvedRelated(entry), contexts: repo.contexts(entry.id), review: repo.reviewState(entry.id) });
   });
 
   app.post('/api/entries/:id/enrich', async (req, res) => {
@@ -251,12 +329,13 @@ export function createApp(repo: Repo, deps: Deps, opts: { webDist?: string; allo
     // Force a fresh entry-level enrichment by resetting status first.
     repo.db.prepare(`UPDATE entries SET enrich_status = 'pending' WHERE id = ?`).run(entry.id);
     await runEnrichment(entry.id, latest?.id ?? null, entry.text, latest?.sentence ?? '');
-    res.json({ entry: repo.getEntry(entry.id), contexts: repo.contexts(entry.id) });
+    res.json({ entry: withResolvedRelated(repo.getEntry(entry.id)!), contexts: repo.contexts(entry.id) });
   });
 
   app.get('/api/review/queue', (req, res) => {
     const limit = Math.min(Math.max(Number(req.query.limit) || 100, 1), 500);
-    const items = repo.dueEntries(Date.now(), limit).map((item) => ({ ...item, preview: preview(item.review.stage) }));
+    const kind = asKind(req.query.kind);
+    const items = repo.dueEntries(Date.now(), limit, kind).map((item) => ({ ...item, preview: preview(item.review.stage) }));
     res.json({ items, intervals: INTERVALS, masteredStage: MASTERED_STAGE });
   });
 
